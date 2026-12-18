@@ -23,6 +23,9 @@ import java.io.BufferedWriter;
 import java.io.Closeable;
 import java.io.Flushable;
 import java.io.Writer;
+import java.lang.invoke.ConstantBootstraps;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.logging.ErrorManager;
@@ -35,9 +38,31 @@ import org.jboss.logmanager.ExtLogRecord;
  * A handler which writes to any {@code Writer}.
  */
 public class WriterHandler extends ExtHandler {
+    /**
+     * Maximum number of consecutive writes whose flush may be deferred to waiting writers.
+     */
+    private static final int MAX_COMBINED_FLUSHES = 64;
+    /**
+     * Handle for atomic updates to {@link #waitingWriters}.
+     */
+    private static final VarHandle waitingWritersHandle = ConstantBootstraps.fieldVarHandle(MethodHandles.lookup(),
+            "waitingWriters", VarHandle.class, WriterHandler.class, int.class);
 
     private volatile boolean checkHeadEncoding = true;
     private volatile boolean checkTailEncoding = true;
+    /**
+     * The number of waiting writers that fell back to blocking on {@link #lock}.
+     * Accessed via {@link #waitingWritersHandle} (not unused).
+     *
+     * @see #waitingWritersHandle
+     */
+    @SuppressWarnings("unused")
+    private int waitingWriters;
+    /**
+     * The number of consecutive writes whose flush was deferred to a waiting writer.
+     * Guarded by {@link #lock}.
+     */
+    private int skippedFlushes;
     private Writer writer;
 
     /**
@@ -46,7 +71,9 @@ public class WriterHandler extends ExtHandler {
     public WriterHandler() {
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     */
     protected void doPublish(final ExtLogRecord record) {
         // avoid reentrancy, which will generally cause a stack overflow
         if (lock.isHeldByCurrentThread()) {
@@ -60,30 +87,66 @@ public class WriterHandler extends ExtHandler {
             reportError("Formatting error", ex, ErrorManager.FORMAT_FAILURE);
             return;
         }
-        if (formatted.length() == 0) {
+        if (formatted.isEmpty()) {
             // nothing to write; don't bother
             return;
         }
         try {
-            lock.lock();
+            // Fast path: uncontended callers acquire the lock via tryLock() without updating waitingWriters.
+            // Contended callers register in waitingWriters so the active writer can defer flushing to them.
+            final boolean counted = !lock.tryLock();
+            if (counted) {
+                waitingWritersHandle.getAndAddAcquire(this, 1);
+                try {
+                    lock.lock();
+                } catch (Throwable t) {
+                    waitingWritersHandle.getAndAddRelease(this, -1);
+                    throw t;
+                }
+            }
+            boolean wrote = false;
             try {
                 if (writer == null) {
+                    // nothing to write to
                     return;
                 }
                 preWrite(record);
+                // writer may have been changed by preWrite; re-check it
                 final Writer writer = this.writer;
                 if (writer == null) {
+                    // nothing to write to
                     return;
                 }
                 writer.write(formatted);
-                // only flush if something was written
-                super.doPublish(record);
+                wrote = true;
             } finally {
-                lock.unlock();
+                try {
+                    final int remainingWaiters = counted
+                            ? (int) waitingWritersHandle.getAndAddRelease(this, -1) - 1
+                            : (int) waitingWritersHandle.getOpaque(this);
+                    if (isAutoFlush()) {
+                        if (wrote && (remainingWaiters == 0 || ++skippedFlushes >= MAX_COMBINED_FLUSHES)) {
+                            skippedFlushes = 0;
+                            flush();
+                        } else if (!wrote && skippedFlushes > 0 && remainingWaiters == 0) {
+                            // Earlier writers deferred flushing to us; flush silently so we do not mask
+                            // any preWrite/write exception in OnlyOnceErrorManager.
+                            skippedFlushes = 0;
+                            final Writer w = this.writer;
+                            if (w != null) {
+                                try {
+                                    w.flush();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    lock.unlock();
+                }
             }
         } catch (Exception ex) {
             reportError("Error writing log message", ex, ErrorManager.WRITE_FAILURE);
-            return;
         }
     }
 
@@ -115,6 +178,7 @@ public class WriterHandler extends ExtHandler {
                     writeTail(oldWriter);
                     safeFlush(oldWriter);
                 }
+                skippedFlushes = 0;
                 if (writer != null) {
                     writeHead(this.writer = new BufferedWriter(writer));
                 } else {
@@ -224,6 +288,7 @@ public class WriterHandler extends ExtHandler {
         lock.lock();
         try {
             safeFlush(writer);
+            skippedFlushes = 0;
         } finally {
             lock.unlock();
         }
